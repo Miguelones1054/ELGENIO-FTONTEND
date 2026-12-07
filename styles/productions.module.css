@@ -388,6 +388,37 @@
   flex-wrap: wrap;
 }
 
+.formFooterActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.infoBanner {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  color: #9a3412;
+  font-size: 0.88rem;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.queueItemError {
+  margin: 0;
+  font-size: 0.75rem;
+  color: #dc2626;
+  line-height: 1.35;
+}
+
+.miniFillError {
+  background: #ef4444;
+}
+
 .primaryBtn {
   padding: 12px 22px;
   border: 0;

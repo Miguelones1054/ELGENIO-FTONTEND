@@ -59,6 +59,18 @@ function formatDate(iso: string): string {
   }
 }
 
+async function requestWakeLock(): Promise<{ release: () => Promise<void> } | null> {
+  try {
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
+    };
+    if (!nav.wakeLock?.request) return null;
+    return await nav.wakeLock.request("screen");
+  } catch {
+    return null;
+  }
+}
+
 export function ProductionsManager() {
   const [productions, setProductions] = useState<AdminProduction[]>([]);
   const [loading, setLoading] = useState(true);
@@ -69,9 +81,11 @@ export function ProductionsManager() {
   const [pin, setPin] = useState(() => generateRandomPin());
   const [description, setDescription] = useState("");
   const [queue, setQueue] = useState<QueuedUploadItem[]>([]);
+  const [draftProduction, setDraftProduction] = useState<AdminProduction | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [formInfo, setFormInfo] = useState<string | null>(null);
 
   // Estado UI de colecciones existentes
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
@@ -79,6 +93,7 @@ export function ProductionsManager() {
   const [deletingFileKey, setDeletingFileKey] = useState<string | null>(null);
   const [inlineUpload, setInlineUpload] = useState<InlineUploadState | null>(null);
   const [inlineError, setInlineError] = useState<string | null>(null);
+  const [inlineInfo, setInlineInfo] = useState<string | null>(null);
 
   // Modales
   const [shareModal, setShareModal] = useState<ShareModalState | null>(null);
@@ -86,6 +101,11 @@ export function ProductionsManager() {
   const [lightboxFile, setLightboxFile] = useState<ProductionFile | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const queueRef = useRef<QueuedUploadItem[]>([]);
+
+  useEffect(() => {
+    queueRef.current = queue;
+  }, [queue]);
 
   const refreshProductions = useCallback(async () => {
     setLoading(true);
@@ -106,18 +126,33 @@ export function ProductionsManager() {
 
   function addFilesToQueue(fileList: FileList | File[]) {
     setFormError(null);
+    setFormInfo(null);
     const incoming = Array.from(fileList);
     if (incoming.length === 0) return;
 
     const valid: QueuedUploadItem[] = [];
     const rejected: string[] = [];
+    const duplicates: string[] = [];
+    const existingKeys = new Set(
+      queueRef.current.map((item) => `${item.file.name}::${item.file.size}::${item.file.lastModified}`),
+    );
 
     for (const file of incoming) {
       const kind = detectProductionFileKind(file);
       if (!kind) {
-        rejected.push(file.name);
+        rejected.push(file.name || "archivo sin nombre");
         continue;
       }
+      if (!file.size || file.size <= 0) {
+        rejected.push(`${file.name || "archivo"} (vacío)`);
+        continue;
+      }
+      const key = `${file.name}::${file.size}::${file.lastModified}`;
+      if (existingKeys.has(key)) {
+        duplicates.push(file.name || "archivo");
+        continue;
+      }
+      existingKeys.add(key);
       valid.push({
         localId: `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
         file,
@@ -129,8 +164,20 @@ export function ProductionsManager() {
       });
     }
 
+    const notes: string[] = [];
     if (rejected.length > 0) {
-      setFormError(`Algunos archivos tienen un formato incompatible y se omitieron: ${rejected.join(", ")}`);
+      notes.push(`Se omitieron ${rejected.length} archivo(s) incompatibles o vacíos.`);
+    }
+    if (duplicates.length > 0) {
+      notes.push(`${duplicates.length} ya estaban en la cola y se omitieron.`);
+    }
+    if (valid.length >= 15) {
+      notes.push(
+        `Seleccionaste ${valid.length} archivos. Puedes subirlos todos ahora; si alguno falla, el resto continúa y podrás reintentar solo los pendientes.`,
+      );
+    }
+    if (notes.length > 0) {
+      setFormInfo(notes.join(" "));
     }
 
     if (valid.length > 0) {
@@ -152,127 +199,273 @@ export function ProductionsManager() {
     setQueue((prev) => prev.filter((item) => item.localId !== localId));
   }
 
+  function clearFinishedFromQueue() {
+    setQueue((prev) => prev.filter((item) => item.stage !== "done"));
+  }
+
+  function resetDraftForm() {
+    setDraftProduction(null);
+    setReference("");
+    setDescription("");
+    setPin(generateRandomPin());
+    setQueue([]);
+    setFormError(null);
+    setFormInfo(null);
+  }
+
+  async function uploadPendingQueueItems(production: AdminProduction): Promise<{
+    production: AdminProduction;
+    successCount: number;
+    failCount: number;
+  }> {
+    let latestProduction = production;
+    let successCount = 0;
+    let failCount = 0;
+
+    const pending = queueRef.current.filter((item) => item.stage === "queued" || item.stage === "error");
+    for (const item of pending) {
+      setQueue((prev) =>
+        prev.map((q) =>
+          q.localId === item.localId
+            ? { ...q, stage: "uploading", error: undefined, uploadedBytes: 0, percent: 0 }
+            : q,
+        ),
+      );
+
+      try {
+        const result = await uploadProductionFileWithProgress(production.id, item.file, (progress) => {
+          setQueue((prev) =>
+            prev.map((q) =>
+              q.localId === item.localId
+                ? {
+                    ...q,
+                    uploadedBytes: progress.uploadedBytes,
+                    totalBytes: progress.totalBytes,
+                    percent: progress.percent,
+                    stage: progress.stage,
+                    error: undefined,
+                  }
+                : q,
+            ),
+          );
+        });
+        latestProduction = result.production;
+        successCount += 1;
+        setProductions((prev) => prev.map((p) => (p.id === latestProduction.id ? latestProduction : p)));
+        setDraftProduction(latestProduction);
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.localId === item.localId
+              ? { ...q, stage: "done", percent: 100, uploadedBytes: q.totalBytes, error: undefined }
+              : q,
+          ),
+        );
+      } catch (uploadErr) {
+        failCount += 1;
+        const msg = uploadErr instanceof Error ? uploadErr.message : "Error al subir el archivo";
+        setQueue((prev) =>
+          prev.map((q) => (q.localId === item.localId ? { ...q, stage: "error", error: msg } : q)),
+        );
+      }
+    }
+
+    return { production: latestProduction, successCount, failCount };
+  }
+
   async function handleCreateAndUpload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError(null);
+    setFormInfo(null);
 
     const trimmedRef = reference.trim();
     const cleanPin = pin.replace(/\D/g, "").slice(0, 4);
+    const pendingCount = queue.filter((item) => item.stage === "queued" || item.stage === "error").length;
 
-    if (!trimmedRef) {
-      setFormError("Ingresa una referencia para identificar la producción.");
-      return;
+    if (!draftProduction) {
+      if (!trimmedRef) {
+        setFormError("Ingresa una referencia para identificar la producción.");
+        return;
+      }
+      if (cleanPin.length !== 4) {
+        setFormError("El PIN de acceso debe tener exactamente 4 dígitos.");
+        return;
+      }
     }
-    if (cleanPin.length !== 4) {
-      setFormError("El PIN de acceso debe tener exactamente 4 dígitos.");
-      return;
-    }
-    if (queue.length === 0) {
-      setFormError("Selecciona al menos una foto o video para subir a la colección.");
+    if (pendingCount === 0) {
+      setFormError("Selecciona al menos una foto o video pendiente para subir.");
       return;
     }
 
     setSubmitting(true);
-    let created: AdminProduction | null = null;
+    const wakeLock = await requestWakeLock();
 
     try {
-      created = await createAdminProduction({
-        reference: trimmedRef,
-        pin: cleanPin,
-        description: description.trim(),
-      });
-
-      let latestProduction = created;
-      setProductions((prev) => [latestProduction, ...prev]);
-
-      for (const item of queue) {
-        setQueue((prev) =>
-          prev.map((q) => (q.localId === item.localId ? { ...q, stage: "uploading", error: undefined } : q)),
-        );
-
-        try {
-          const result = await uploadProductionFileWithProgress(created.id, item.file, (progress) => {
-            setQueue((prev) =>
-              prev.map((q) =>
-                q.localId === item.localId
-                  ? {
-                      ...q,
-                      uploadedBytes: progress.uploadedBytes,
-                      totalBytes: progress.totalBytes,
-                      percent: progress.percent,
-                      stage: progress.stage,
-                    }
-                  : q,
-              ),
-            );
-          });
-          latestProduction = result.production;
-          setProductions((prev) => prev.map((p) => (p.id === latestProduction.id ? latestProduction : p)));
-        } catch (uploadErr) {
-          const msg = uploadErr instanceof Error ? uploadErr.message : "Error al subir el archivo";
-          setQueue((prev) =>
-            prev.map((q) => (q.localId === item.localId ? { ...q, stage: "error", error: msg } : q)),
-          );
-          throw new Error(
-            `Falló la subida de "${item.file.name}": ${msg}. La colección "${created.reference}" quedó guardada para que puedas completar los archivos faltantes o eliminarla.`,
-          );
-        }
+      let production = draftProduction;
+      if (!production) {
+        production = await createAdminProduction({
+          reference: trimmedRef,
+          pin: cleanPin,
+          description: description.trim(),
+        });
+        setDraftProduction(production);
+        setProductions((prev) => [production!, ...prev.filter((p) => p.id !== production!.id)]);
       }
 
-      // Todos los archivos subieron exitosamente: abrir modal con mensaje y botón copiar
-      const createdRef = latestProduction.reference;
-      const createdPin = latestProduction.pin;
-      setExpandedIds((prev) => ({ ...prev, [latestProduction.id]: true }));
-      setReference("");
-      setDescription("");
-      setPin(generateRandomPin());
-      setQueue([]);
-      setCopied(false);
-      setShareModal({ reference: createdRef, pin: createdPin });
+      const result = await uploadPendingQueueItems(production);
+      setExpandedIds((prev) => ({ ...prev, [result.production.id]: true }));
+
+      if (result.failCount === 0) {
+        setCopied(false);
+        setShareModal({ reference: result.production.reference, pin: result.production.pin });
+        setFormInfo(
+          `Se subieron ${result.successCount} archivo(s) correctamente. Ya puedes copiar el mensaje de entrega.`,
+        );
+        resetDraftForm();
+      } else {
+        clearFinishedFromQueue();
+        setFormError(
+          `Se subieron ${result.successCount} archivo(s) y quedaron ${result.failCount} pendientes. Usa “Reintentar pendientes” para completarlos sin perder los que ya quedaron en el servidor.`,
+        );
+        setFormInfo(
+          `La producción "${result.production.reference}" ya está creada (PIN ${result.production.pin}). Puedes seguir agregando clips o reintentar solo los que fallaron.`,
+        );
+      }
     } catch (err) {
       setFormError(err instanceof Error ? err.message : "No se pudo completar la creación de la producción.");
     } finally {
       setSubmitting(false);
+      if (wakeLock) {
+        try {
+          await wakeLock.release();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  async function handleRetryFailed() {
+    if (!draftProduction || submitting) return;
+    const pendingCount = queue.filter((item) => item.stage === "queued" || item.stage === "error").length;
+    if (pendingCount === 0) {
+      setFormInfo("No hay archivos pendientes por reintentar.");
+      return;
+    }
+
+    setFormError(null);
+    setFormInfo(null);
+    setSubmitting(true);
+    const wakeLock = await requestWakeLock();
+
+    try {
+      const result = await uploadPendingQueueItems(draftProduction);
+      setExpandedIds((prev) => ({ ...prev, [result.production.id]: true }));
+
+      if (result.failCount === 0) {
+        setCopied(false);
+        setShareModal({ reference: result.production.reference, pin: result.production.pin });
+        setFormInfo(`Se completaron los ${result.successCount} archivo(s) pendientes.`);
+        resetDraftForm();
+      } else {
+        clearFinishedFromQueue();
+        setFormError(
+          `Quedaron ${result.failCount} archivo(s) pendientes. Reintenta de nuevo o súbelos en grupos más pequeños.`,
+        );
+      }
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "No se pudieron reintentar los archivos pendientes.");
+    } finally {
+      setSubmitting(false);
+      if (wakeLock) {
+        try {
+          await wakeLock.release();
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 
   async function handleAddMoreFiles(productionId: string, fileList: FileList | null) {
     if (!fileList || fileList.length === 0) return;
     setInlineError(null);
-    const files = Array.from(fileList).filter((f) => detectProductionFileKind(f) !== null);
+    setInlineInfo(null);
+
+    const files = Array.from(fileList).filter((f) => {
+      const kind = detectProductionFileKind(f);
+      return kind !== null && f.size > 0;
+    });
     if (files.length === 0) {
-      setInlineError("Solo se permiten fotos o videos compatibles.");
+      setInlineError("Solo se permiten fotos o videos compatibles con tamaño válido.");
       return;
     }
 
     const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
     let completedBytes = 0;
+    let successCount = 0;
+    let failCount = 0;
+    const failedNames: string[] = [];
+    const wakeLock = await requestWakeLock();
 
     try {
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        const result = await uploadProductionFileWithProgress(productionId, file, (progress) => {
-          const currentUploaded = completedBytes + progress.uploadedBytes;
-          const overallPct = totalBytes > 0 ? Math.min(100, Math.round((currentUploaded / totalBytes) * 100)) : 100;
+        try {
+          const result = await uploadProductionFileWithProgress(productionId, file, (progress) => {
+            const currentUploaded = completedBytes + progress.uploadedBytes;
+            const overallPct = totalBytes > 0 ? Math.min(100, Math.round((currentUploaded / totalBytes) * 100)) : 100;
+            setInlineUpload({
+              productionId,
+              currentIndex: i + 1,
+              totalFiles: files.length,
+              currentFileName: file.name,
+              uploadedBytes: currentUploaded,
+              totalBytes,
+              percent: overallPct,
+              stage: progress.stage,
+            });
+          });
+          completedBytes += file.size;
+          successCount += 1;
+          setProductions((prev) => prev.map((p) => (p.id === productionId ? result.production : p)));
+        } catch (err) {
+          failCount += 1;
+          failedNames.push(file.name || `archivo ${i + 1}`);
+          // Avanzamos el progreso global para no quedarnos trabados en el archivo fallido.
+          completedBytes += file.size;
           setInlineUpload({
             productionId,
             currentIndex: i + 1,
             totalFiles: files.length,
             currentFileName: file.name,
-            uploadedBytes: currentUploaded,
+            uploadedBytes: completedBytes,
             totalBytes,
-            percent: overallPct,
-            stage: progress.stage,
+            percent: totalBytes > 0 ? Math.min(100, Math.round((completedBytes / totalBytes) * 100)) : 100,
+            stage: "error",
           });
-        });
-        completedBytes += file.size;
-        setProductions((prev) => prev.map((p) => (p.id === productionId ? result.production : p)));
+          void err;
+        }
       }
+
       setExpandedIds((prev) => ({ ...prev, [productionId]: true }));
-    } catch (err) {
-      setInlineError(err instanceof Error ? err.message : "Error al agregar archivos");
+      if (failCount === 0) {
+        setInlineInfo(`Se agregaron ${successCount} archivo(s) correctamente.`);
+      } else {
+        setInlineError(
+          `Se agregaron ${successCount} archivo(s) y fallaron ${failCount}: ${failedNames.slice(0, 5).join(", ")}${
+            failedNames.length > 5 ? "…" : ""
+          }. Vuelve a usar “Agregar archivos” solo con los que faltan.`,
+        );
+      }
     } finally {
       setInlineUpload(null);
+      if (wakeLock) {
+        try {
+          await wakeLock.release();
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 
@@ -337,11 +530,17 @@ export function ProductionsManager() {
   }
 
   const totalQueueBytes = queue.reduce((sum, item) => sum + item.totalBytes, 0);
-  const uploadedQueueBytes = queue.reduce((sum, item) => sum + item.uploadedBytes, 0);
+  const uploadedQueueBytes = queue.reduce((sum, item) => {
+    if (item.stage === "done") return sum + item.totalBytes;
+    return sum + item.uploadedBytes;
+  }, 0);
   const overallQueuePercent =
     totalQueueBytes > 0 ? Math.min(100, Math.round((uploadedQueueBytes / totalQueueBytes) * 100)) : 0;
   const doneCount = queue.filter((q) => q.stage === "done").length;
+  const errorCount = queue.filter((q) => q.stage === "error").length;
+  const pendingCount = queue.filter((q) => q.stage === "queued" || q.stage === "error").length;
   const activeItem = queue.find((q) => q.stage === "uploading" || q.stage === "processing");
+  const processedCount = queue.filter((q) => q.stage === "done" || q.stage === "error").length;
 
   return (
     <div className={styles.wrap}>
@@ -349,10 +548,13 @@ export function ProductionsManager() {
       <section className={styles.card}>
         <div className={styles.sectionHeader}>
           <div>
-            <h2 className={styles.sectionTitle}>Nueva producción para entrega</h2>
+            <h2 className={styles.sectionTitle}>
+              {draftProduction ? `Completar producción: ${draftProduction.reference}` : "Nueva producción para entrega"}
+            </h2>
             <p className={styles.sectionSubtitle}>
-              Los archivos se suben directamente al servidor conservando su tamaño y calidad original. El sistema genera
-              vistas previas ligeras y miniaturas de video de forma automática.
+              Los archivos se suben directamente al servidor conservando su tamaño y calidad original. Si un clip falla,
+              el resto continúa y puedes reintentar solo los pendientes. En celular conviene ir en grupos de 8 a 12
+              clips.
             </p>
           </div>
         </div>
@@ -364,11 +566,11 @@ export function ProductionsManager() {
               <input
                 className={styles.input}
                 type="text"
-                value={reference}
+                value={draftProduction ? draftProduction.reference : reference}
                 onChange={(e) => setReference(e.target.value)}
                 placeholder="Ej. BODA-SOFIA-2026"
-                disabled={submitting}
-                required
+                disabled={submitting || Boolean(draftProduction)}
+                required={!draftProduction}
               />
             </label>
 
@@ -380,15 +582,15 @@ export function ProductionsManager() {
                   type="text"
                   inputMode="numeric"
                   maxLength={4}
-                  value={pin}
+                  value={draftProduction ? draftProduction.pin : pin}
                   onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 4))}
-                  disabled={submitting}
-                  required
+                  disabled={submitting || Boolean(draftProduction)}
+                  required={!draftProduction}
                 />
                 <button
                   type="button"
                   className={styles.secondaryBtn}
-                  disabled={submitting}
+                  disabled={submitting || Boolean(draftProduction)}
                   onClick={() => setPin(generateRandomPin())}
                 >
                   Nuevo PIN
@@ -403,7 +605,7 @@ export function ProductionsManager() {
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="Ej. Material editado en máxima resolución. Recuerda descargarlo en un computador o celular con espacio disponible."
-                disabled={submitting}
+                disabled={submitting || Boolean(draftProduction)}
               />
             </label>
           </div>
@@ -417,9 +619,13 @@ export function ProductionsManager() {
             onDragLeave={() => setIsDragging(false)}
             onDrop={handleDrop}
           >
-            <p className={styles.dropzoneTitle}>Toca aquí para elegir fotos y videos desde tu celular o computador</p>
+            <p className={styles.dropzoneTitle}>
+              {draftProduction
+                ? "Toca para agregar más clips a esta producción"
+                : "Toca aquí para elegir fotos y videos desde tu celular o computador"}
+            </p>
             <p className={styles.dropzoneHint}>
-              Puedes seleccionar varios a la vez · Incluye HEIC, JPG, PNG, MOV y MP4 · Conservan su calidad original
+              Puedes seleccionar varios a la vez · HEIC, JPG, PNG, MOV y MP4 · Si vas a subir muchos, hazlo por lotes
             </p>
             <input
               ref={fileInputRef}
@@ -441,23 +647,34 @@ export function ProductionsManager() {
             <div className={styles.queueBox}>
               <div className={styles.queueSummary}>
                 <span>
-                  {queue.length} {queue.length === 1 ? "archivo seleccionado" : "archivos seleccionados"} ·{" "}
-                  {formatFileSize(totalQueueBytes)}
+                  {queue.length} en cola · {doneCount} listos · {errorCount} con error · {formatFileSize(totalQueueBytes)}
                 </span>
                 {!submitting ? (
-                  <button type="button" className={styles.smallRemoveBtn} onClick={() => setQueue([])}>
+                  <button
+                    type="button"
+                    className={styles.smallRemoveBtn}
+                    onClick={() => {
+                      setQueue([]);
+                      if (!draftProduction) {
+                        setFormInfo(null);
+                        setFormError(null);
+                      }
+                    }}
+                  >
                     Limpiar lista
                   </button>
                 ) : null}
               </div>
 
-              {submitting ? (
+              {submitting || doneCount > 0 || errorCount > 0 ? (
                 <div className={styles.overallProgressCard} aria-live="polite">
                   <div className={styles.progressTop}>
                     <span>
                       {activeItem?.stage === "processing"
                         ? `Generando vista previa de ${activeItem.file.name}…`
-                        : `Subiendo archivo ${Math.min(doneCount + 1, queue.length)} de ${queue.length}`}
+                        : submitting
+                          ? `Subiendo archivo ${Math.min(processedCount + 1, queue.length)} de ${queue.length}`
+                          : `${doneCount} listos · ${pendingCount} pendientes`}
                     </span>
                     <span className={styles.progressPercent}>{overallQueuePercent}%</span>
                   </div>
@@ -513,11 +730,19 @@ export function ProductionsManager() {
                       </div>
                     </div>
 
+                    {item.stage === "error" && item.error ? (
+                      <p className={styles.queueItemError}>{item.error}</p>
+                    ) : null}
+
                     {item.stage !== "queued" ? (
                       <div className={styles.miniTrack}>
                         <div
-                          className={`${styles.miniFill} ${item.stage === "done" ? styles.miniFillDone : ""}`}
-                          style={{ width: `${item.stage === "done" ? 100 : item.percent}%` }}
+                          className={`${styles.miniFill} ${item.stage === "done" ? styles.miniFillDone : ""} ${
+                            item.stage === "error" ? styles.miniFillError : ""
+                          }`}
+                          style={{
+                            width: `${item.stage === "done" ? 100 : item.stage === "error" ? Math.max(item.percent, 8) : item.percent}%`,
+                          }}
                         />
                       </div>
                     ) : null}
@@ -527,15 +752,56 @@ export function ProductionsManager() {
             </div>
           ) : null}
 
+          {formInfo ? <div className={styles.infoBanner}>{formInfo}</div> : null}
           {formError ? <div className={styles.errorBanner}>{formError}</div> : null}
 
           <div className={styles.formFooter}>
             <span className={styles.sectionSubtitle}>
-              El cliente accederá desde <strong>elgenio.co/entregas</strong> con la referencia y el PIN.
+              {draftProduction
+                ? `Producción activa: ${draftProduction.reference} · PIN ${draftProduction.pin}`
+                : (
+                  <>
+                    El cliente accederá desde <strong>elgenio.co/entregas</strong> con la referencia y el PIN.
+                  </>
+                )}
             </span>
-            <button type="submit" className={styles.primaryBtn} disabled={submitting || queue.length === 0}>
-              {submitting ? `Subiendo… ${overallQueuePercent}%` : "Crear producción y subir archivos"}
-            </button>
+            <div className={styles.formFooterActions}>
+              {draftProduction ? (
+                <button
+                  type="button"
+                  className={styles.secondaryBtn}
+                  disabled={submitting}
+                  onClick={() => {
+                    setCopied(false);
+                    setShareModal({ reference: draftProduction.reference, pin: draftProduction.pin });
+                  }}
+                >
+                  Mensaje de entrega
+                </button>
+              ) : null}
+              {draftProduction && pendingCount > 0 ? (
+                <button
+                  type="button"
+                  className={styles.secondaryBtn}
+                  disabled={submitting}
+                  onClick={handleRetryFailed}
+                >
+                  Reintentar pendientes ({pendingCount})
+                </button>
+              ) : null}
+              {draftProduction ? (
+                <button type="button" className={styles.secondaryBtn} disabled={submitting} onClick={resetDraftForm}>
+                  Empezar otra producción
+                </button>
+              ) : null}
+              <button type="submit" className={styles.primaryBtn} disabled={submitting || pendingCount === 0}>
+                {submitting
+                  ? `Subiendo… ${overallQueuePercent}%`
+                  : draftProduction
+                    ? `Subir pendientes (${pendingCount})`
+                    : "Crear producción y subir archivos"}
+              </button>
+            </div>
           </div>
         </form>
       </section>
@@ -555,6 +821,7 @@ export function ProductionsManager() {
           </button>
         </div>
 
+        {inlineInfo ? <div className={styles.infoBanner}>{inlineInfo}</div> : null}
         {inlineError ? <div className={styles.errorBanner}>{inlineError}</div> : null}
         {loadError ? <div className={styles.errorBanner}>{loadError}</div> : null}
 
