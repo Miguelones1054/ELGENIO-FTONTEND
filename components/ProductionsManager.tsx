@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import {
+  PRODUCTION_FILE_ACCEPT,
   buildDeliveryShareMessage,
   createAdminProduction,
   deleteAdminProduction,
@@ -85,8 +86,6 @@ export function ProductionsManager() {
   const [lightboxFile, setLightboxFile] = useState<ProductionFile | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const addMoreInputRef = useRef<HTMLInputElement | null>(null);
-  const addMoreTargetRef = useRef<string | null>(null);
 
   const refreshProductions = useCallback(async () => {
     setLoading(true);
@@ -139,7 +138,7 @@ export function ProductionsManager() {
     }
   }
 
-  function handleDrop(event: DragEvent<HTMLDivElement>) {
+  function handleDrop(event: DragEvent<HTMLLabelElement>) {
     event.preventDefault();
     setIsDragging(false);
     if (submitting) return;
@@ -274,9 +273,6 @@ export function ProductionsManager() {
       setInlineError(err instanceof Error ? err.message : "Error al agregar archivos");
     } finally {
       setInlineUpload(null);
-      if (addMoreInputRef.current) {
-        addMoreInputRef.current.value = "";
-      }
     }
   }
 
@@ -412,35 +408,24 @@ export function ProductionsManager() {
             </label>
           </div>
 
-          <div
+          <label
             className={`${styles.dropzone} ${isDragging ? styles.dropzoneActive : ""}`}
-            onClick={() => {
-              if (!submitting) fileInputRef.current?.click();
-            }}
             onDragOver={(e) => {
               e.preventDefault();
               if (!submitting) setIsDragging(true);
             }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={handleDrop}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (!submitting && (e.key === "Enter" || e.key === " ")) {
-                e.preventDefault();
-                fileInputRef.current?.click();
-              }
-            }}
           >
-            <p className={styles.dropzoneTitle}>Haz clic o arrastra aquí las fotos y videos originales</p>
+            <p className={styles.dropzoneTitle}>Toca aquí para elegir fotos y videos desde tu celular o computador</p>
             <p className={styles.dropzoneHint}>
-              Puedes seleccionar múltiples fotos y videos a la vez · Conservan su tamaño y calidad 100% original
+              Puedes seleccionar varios a la vez · Incluye HEIC, JPG, PNG, MOV y MP4 · Conservan su calidad original
             </p>
             <input
               ref={fileInputRef}
-              className={styles.hiddenInput}
+              className={styles.dropzoneInput}
               type="file"
-              accept="image/*,video/*"
+              accept={PRODUCTION_FILE_ACCEPT}
               multiple
               disabled={submitting}
               onChange={(e) => {
@@ -450,7 +435,7 @@ export function ProductionsManager() {
                 e.target.value = "";
               }}
             />
-          </div>
+          </label>
 
           {queue.length > 0 ? (
             <div className={styles.queueBox}>
@@ -570,20 +555,6 @@ export function ProductionsManager() {
           </button>
         </div>
 
-        <input
-          ref={addMoreInputRef}
-          className={styles.hiddenInput}
-          type="file"
-          accept="image/*,video/*"
-          multiple
-          onChange={(e) => {
-            const targetId = addMoreTargetRef.current;
-            if (targetId) {
-              handleAddMoreFiles(targetId, e.target.files);
-            }
-          }}
-        />
-
         {inlineError ? <div className={styles.errorBanner}>{inlineError}</div> : null}
         {loadError ? <div className={styles.errorBanner}>{loadError}</div> : null}
 
@@ -627,17 +598,29 @@ export function ProductionsManager() {
                       >
                         Mensaje de entrega
                       </button>
-                      <button
-                        type="button"
+                      <label
                         className={styles.actionBtn}
-                        disabled={Boolean(inlineUpload) || submitting}
-                        onClick={() => {
-                          addMoreTargetRef.current = prod.id;
-                          addMoreInputRef.current?.click();
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          opacity: Boolean(inlineUpload) || submitting ? 0.55 : 1,
+                          pointerEvents: Boolean(inlineUpload) || submitting ? "none" : "auto",
+                          cursor: Boolean(inlineUpload) || submitting ? "not-allowed" : "pointer",
                         }}
                       >
                         Agregar archivos
-                      </button>
+                        <input
+                          className={styles.hiddenInput}
+                          type="file"
+                          accept={PRODUCTION_FILE_ACCEPT}
+                          multiple
+                          disabled={Boolean(inlineUpload) || submitting}
+                          onChange={(e) => {
+                            handleAddMoreFiles(prod.id, e.target.files);
+                            e.target.value = "";
+                          }}
+                        />
+                      </label>
                       <button
                         type="button"
                         className={styles.actionBtn}

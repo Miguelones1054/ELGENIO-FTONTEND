@@ -44,6 +44,44 @@ export type FileUploadProgress = {
   stage: FileUploadStage;
 };
 
+/** Extensiones explícitas para iOS/Android (HEIC, MOV, etc.). */
+export const PRODUCTION_FILE_ACCEPT =
+  "image/*,video/*,image/heic,image/heif,.heic,.heif,.jpg,.jpeg,.png,.webp,.gif,.bmp,.tif,.tiff,.avif,.mp4,.mov,.m4v,.webm,.mkv,.avi,.3gp,.3g2";
+
+const IMAGE_EXTS = new Set([
+  "jpg",
+  "jpeg",
+  "png",
+  "webp",
+  "gif",
+  "heic",
+  "heif",
+  "bmp",
+  "tif",
+  "tiff",
+  "avif",
+  "dng",
+  "cr2",
+  "cr3",
+  "nef",
+  "arw",
+]);
+
+const VIDEO_EXTS = new Set([
+  "mp4",
+  "mov",
+  "m4v",
+  "webm",
+  "mkv",
+  "avi",
+  "qt",
+  "3gp",
+  "3g2",
+  "mts",
+  "m2ts",
+  "mxf",
+]);
+
 function requireAdminToken(): string {
   const token = getAdminToken();
   if (!token) {
@@ -78,23 +116,63 @@ export function resolveProductionMediaUrl(path: string): string {
   return apiUrl(path);
 }
 
+function fileExtension(name: string): string {
+  const base = name.split(/[/\\]/).pop() || name;
+  const parts = base.split(".");
+  if (parts.length < 2) return "";
+  return (parts.pop() || "").toLowerCase();
+}
+
+function isMobileBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent);
+}
+
 export function detectProductionFileKind(file: File): ProductionFileKind | null {
-  const mime = (file.type || "").toLowerCase();
+  const mime = (file.type || "").toLowerCase().split(";")[0].trim();
   if (mime.startsWith("image/")) return "image";
   if (mime.startsWith("video/")) return "video";
 
-  const ext = file.name.split(".").pop()?.toLowerCase() || "";
-  if (
-    ["jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp", "tif", "tiff", "avif", "dng", "cr2", "cr3", "nef", "arw"].includes(
-      ext,
-    )
-  ) {
+  const ext = fileExtension(file.name || "");
+  if (IMAGE_EXTS.has(ext)) return "image";
+  if (VIDEO_EXTS.has(ext)) return "video";
+
+  // iOS a veces entrega nombres genéricos sin extensión útil.
+  const lowerName = (file.name || "").toLowerCase();
+  if (lowerName.startsWith("image") || lowerName.includes("photo") || lowerName.includes("img_")) {
     return "image";
   }
-  if (["mp4", "mov", "m4v", "webm", "mkv", "avi", "qt", "3gp", "3g2", "mts", "m2ts", "mxf"].includes(ext)) {
+  if (lowerName.startsWith("video") || lowerName.includes("trim.") || lowerName.includes("reel")) {
     return "video";
   }
+
   return null;
+}
+
+export function ensureUploadFileName(file: File, kind: ProductionFileKind): string {
+  const raw = (file.name || "").trim();
+  const base = raw.split(/[/\\]/).pop() || raw;
+  if (base && fileExtension(base)) {
+    return base;
+  }
+
+  const mime = (file.type || "").toLowerCase();
+  let ext = fileExtension(base);
+  if (!ext) {
+    if (mime.includes("heic")) ext = "heic";
+    else if (mime.includes("heif")) ext = "heif";
+    else if (mime.includes("png")) ext = "png";
+    else if (mime.includes("webp")) ext = "webp";
+    else if (mime.includes("gif")) ext = "gif";
+    else if (mime.includes("quicktime") || mime.includes("mov")) ext = "mov";
+    else if (mime.includes("webm")) ext = "webm";
+    else if (mime.includes("mp4") || mime.includes("m4v")) ext = "mp4";
+    else if (kind === "video") ext = "mov";
+    else ext = "jpg";
+  }
+
+  const stem = (base || (kind === "video" ? "video" : "foto")).replace(/\.[^.]+$/, "") || (kind === "video" ? "video" : "foto");
+  return `${stem}.${ext}`;
 }
 
 export function buildDeliveryShareMessage(reference: string, pin: string): string {
@@ -149,24 +227,36 @@ export async function deleteAdminProductionFile(productionId: string, fileId: st
   );
 }
 
+function preferredChunkSize(serverChunkSize: number, fileSize: number): number {
+  const fallback = 8 * 1024 * 1024;
+  const base = serverChunkSize > 0 ? serverChunkSize : fallback;
+  // En redes móviles usamos fragmentos más pequeños para evitar cortes/timeouts.
+  if (isMobileBrowser()) {
+    return Math.min(base, 2 * 1024 * 1024);
+  }
+  if (fileSize > 200 * 1024 * 1024) {
+    return Math.min(base, 4 * 1024 * 1024);
+  }
+  return base;
+}
+
 function sendChunkXhr(
   url: string,
   token: string,
   chunk: Blob,
   onChunkProgress: (loadedBytes: number) => void,
+  timeoutMs: number,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", url, true);
+    xhr.timeout = timeoutMs;
     xhr.setRequestHeader("Authorization", `Bearer ${token}`);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
 
     xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) {
-        onChunkProgress(Math.min(event.loaded, chunk.size));
-      } else {
-        onChunkProgress(Math.min(event.loaded, chunk.size));
-      }
+      const loaded = Math.min(event.loaded, chunk.size);
+      onChunkProgress(loaded);
     };
 
     xhr.onload = () => {
@@ -191,12 +281,20 @@ function sendChunkXhr(
       reject(new Error("Error de red al subir el archivo. Verifica tu conexión."));
     };
 
+    xhr.ontimeout = () => {
+      reject(new Error("La subida tardó demasiado. Reintentando…"));
+    };
+
     xhr.onabort = () => {
       reject(new Error("La subida fue cancelada."));
     };
 
     xhr.send(chunk);
   });
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 export async function uploadProductionFileWithProgress(
@@ -207,8 +305,13 @@ export async function uploadProductionFileWithProgress(
   const token = requireAdminToken();
   const kind = detectProductionFileKind(file);
   if (!kind) {
-    throw new Error(`Formato no compatible para "${file.name}". Usa fotos o videos.`);
+    throw new Error(`Formato no compatible para "${file.name || "archivo"}". Usa fotos o videos.`);
   }
+  if (!file.size || file.size <= 0) {
+    throw new Error(`El archivo "${file.name || "seleccionado"}" llegó vacío. Vuelve a seleccionarlo desde la galería.`);
+  }
+
+  const filename = ensureUploadFileName(file, kind);
 
   onProgress({
     uploadedBytes: 0,
@@ -223,7 +326,7 @@ export async function uploadProductionFileWithProgress(
       method: "POST",
       headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify({
-        filename: file.name,
+        filename,
         mimeType: file.type || "",
         kind,
         size: file.size,
@@ -231,35 +334,50 @@ export async function uploadProductionFileWithProgress(
     },
   );
 
-  const chunkSize = init.chunkSize || 8 * 1024 * 1024;
+  const chunkSize = preferredChunkSize(init.chunkSize || 0, file.size);
   const uploadId = init.uploadId;
+  const maxAttempts = isMobileBrowser() ? 4 : 2;
+  const chunkTimeoutMs = isMobileBrowser() ? 180_000 : 120_000;
 
   try {
     let offset = 0;
     while (offset < file.size) {
       const end = Math.min(offset + chunkSize, file.size);
       const chunk = file.slice(offset, end);
+      if (chunk.size <= 0) {
+        throw new Error("No se pudo leer un fragmento del archivo. Vuelve a seleccionarlo e intenta de nuevo.");
+      }
+
       const chunkUrl = apiUrl(
         `/administrative-content/productions/${encodeURIComponent(productionId)}/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`,
       );
 
       let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
         try {
-          await sendChunkXhr(chunkUrl, token, chunk, (loadedInChunk) => {
-            const uploadedBytes = Math.min(offset + loadedInChunk, file.size);
-            const percent = file.size > 0 ? Math.min(99, Math.round((uploadedBytes / file.size) * 100)) : 100;
-            onProgress({
-              uploadedBytes,
-              totalBytes: file.size,
-              percent,
-              stage: "uploading",
-            });
-          });
+          await sendChunkXhr(
+            chunkUrl,
+            token,
+            chunk,
+            (loadedInChunk) => {
+              const uploadedBytes = Math.min(offset + loadedInChunk, file.size);
+              const percent = file.size > 0 ? Math.min(99, Math.round((uploadedBytes / file.size) * 100)) : 100;
+              onProgress({
+                uploadedBytes,
+                totalBytes: file.size,
+                percent,
+                stage: "uploading",
+              });
+            },
+            chunkTimeoutMs,
+          );
           lastErr = null;
           break;
         } catch (err) {
           lastErr = err;
+          if (attempt < maxAttempts - 1) {
+            await wait(700 * (attempt + 1));
+          }
         }
       }
 
@@ -294,7 +412,6 @@ export async function uploadProductionFileWithProgress(
 
     return completed;
   } catch (err) {
-    // Limpiar archivo temporal en el servidor si falló
     apiFetch(
       `/administrative-content/productions/${encodeURIComponent(productionId)}/uploads/${encodeURIComponent(uploadId)}`,
       {
