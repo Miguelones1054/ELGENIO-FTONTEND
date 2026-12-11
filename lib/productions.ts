@@ -2,7 +2,7 @@ import { apiFetch } from "@/lib/api";
 import { getAdminToken } from "@/lib/admin-session";
 import { apiUrl } from "@/lib/env";
 
-export type ProductionFileKind = "image" | "video";
+export type ProductionFileKind = "image" | "video" | "zip";
 
 export type ProductionFile = {
   id: string;
@@ -44,9 +44,9 @@ export type FileUploadProgress = {
   stage: FileUploadStage;
 };
 
-/** Extensiones explícitas para iOS/Android (HEIC, MOV, etc.). */
+/** Extensiones explícitas para iOS/Android (HEIC, MOV, ZIP, etc.). */
 export const PRODUCTION_FILE_ACCEPT =
-  "image/*,video/*,image/heic,image/heif,.heic,.heif,.jpg,.jpeg,.png,.webp,.gif,.bmp,.tif,.tiff,.avif,.mp4,.mov,.m4v,.webm,.mkv,.avi,.3gp,.3g2";
+  "image/*,video/*,application/zip,application/x-zip-compressed,image/heic,image/heif,.heic,.heif,.jpg,.jpeg,.png,.webp,.gif,.bmp,.tif,.tiff,.avif,.mp4,.mov,.m4v,.webm,.mkv,.avi,.3gp,.3g2,.zip";
 
 const IMAGE_EXTS = new Set([
   "jpg",
@@ -81,6 +81,10 @@ const VIDEO_EXTS = new Set([
   "m2ts",
   "mxf",
 ]);
+
+const ZIP_EXTS = new Set(["zip"]);
+
+const ZIP_MIMES = new Set(["application/zip", "application/x-zip-compressed", "multipart/x-zip"]);
 
 function requireAdminToken(): string {
   const token = getAdminToken();
@@ -130,15 +134,18 @@ function isMobileBrowser(): boolean {
 
 export function detectProductionFileKind(file: File): ProductionFileKind | null {
   const mime = (file.type || "").toLowerCase().split(";")[0].trim();
+  if (ZIP_MIMES.has(mime) || mime === "application/x-zip") return "zip";
   if (mime.startsWith("image/")) return "image";
   if (mime.startsWith("video/")) return "video";
 
   const ext = fileExtension(file.name || "");
+  if (ZIP_EXTS.has(ext)) return "zip";
   if (IMAGE_EXTS.has(ext)) return "image";
   if (VIDEO_EXTS.has(ext)) return "video";
 
   // iOS a veces entrega nombres genéricos sin extensión útil.
   const lowerName = (file.name || "").toLowerCase();
+  if (lowerName.endsWith(".zip") || lowerName.includes(".zip.")) return "zip";
   if (lowerName.startsWith("image") || lowerName.includes("photo") || lowerName.includes("img_")) {
     return "image";
   }
@@ -159,7 +166,8 @@ export function ensureUploadFileName(file: File, kind: ProductionFileKind): stri
   const mime = (file.type || "").toLowerCase();
   let ext = fileExtension(base);
   if (!ext) {
-    if (mime.includes("heic")) ext = "heic";
+    if (mime.includes("zip")) ext = "zip";
+    else if (mime.includes("heic")) ext = "heic";
     else if (mime.includes("heif")) ext = "heif";
     else if (mime.includes("png")) ext = "png";
     else if (mime.includes("webp")) ext = "webp";
@@ -167,12 +175,20 @@ export function ensureUploadFileName(file: File, kind: ProductionFileKind): stri
     else if (mime.includes("quicktime") || mime.includes("mov")) ext = "mov";
     else if (mime.includes("webm")) ext = "webm";
     else if (mime.includes("mp4") || mime.includes("m4v")) ext = "mp4";
+    else if (kind === "zip") ext = "zip";
     else if (kind === "video") ext = "mov";
     else ext = "jpg";
   }
 
-  const stem = (base || (kind === "video" ? "video" : "foto")).replace(/\.[^.]+$/, "") || (kind === "video" ? "video" : "foto");
+  const fallbackStem = kind === "zip" ? "material" : kind === "video" ? "video" : "foto";
+  const stem = (base || fallbackStem).replace(/\.[^.]+$/, "") || fallbackStem;
   return `${stem}.${ext}`;
+}
+
+export function productionKindLabel(kind: ProductionFileKind): string {
+  if (kind === "zip") return "ZIP";
+  if (kind === "video") return "Video";
+  return "Foto";
 }
 
 export function buildDeliveryShareMessage(reference: string, pin: string): string {
@@ -305,7 +321,7 @@ export async function uploadProductionFileWithProgress(
   const token = requireAdminToken();
   const kind = detectProductionFileKind(file);
   if (!kind) {
-    throw new Error(`Formato no compatible para "${file.name || "archivo"}". Usa fotos o videos.`);
+    throw new Error(`Formato no compatible para "${file.name || "archivo"}". Usa fotos, videos o ZIP.`);
   }
   if (!file.size || file.size <= 0) {
     throw new Error(`El archivo "${file.name || "seleccionado"}" llegó vacío. Vuelve a seleccionarlo desde la galería.`);

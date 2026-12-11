@@ -311,6 +311,35 @@
   color: #7e22ce;
 }
 
+.kindZip {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.zipLightbox {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 28px 20px;
+  text-align: center;
+  color: #e5e7eb;
+}
+
+.zipLightboxTitle {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 800;
+}
+
+.zipLightboxCopy {
+  margin: 0;
+  max-width: 360px;
+  font-size: 0.92rem;
+  line-height: 1.45;
+  color: #cbd5e1;
+}
+
 .fileName {
   font-size: 0.86rem;
   font-weight: 600;

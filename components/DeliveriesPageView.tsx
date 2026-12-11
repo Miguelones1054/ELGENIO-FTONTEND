@@ -5,6 +5,7 @@ import { SiteHeader } from "@/components/SiteHeader";
 import {
   accessClientProduction,
   formatFileSize,
+  productionKindLabel,
   resolveProductionMediaUrl,
   type ClientProduction,
   type ProductionFile,
@@ -14,7 +15,7 @@ import styles from "@/styles/entregas.module.css";
 
 const page = strings.pages.entregas;
 
-type MediaFilter = "all" | "image" | "video";
+type MediaFilter = "all" | "image" | "video" | "zip";
 
 export function DeliveriesPageView() {
   const [reference, setReference] = useState("");
@@ -63,6 +64,7 @@ export function DeliveriesPageView() {
   const allFiles: ProductionFile[] = production?.files || [];
   const photoCount = allFiles.filter((f) => f.kind === "image").length;
   const videoCount = allFiles.filter((f) => f.kind === "video").length;
+  const zipCount = allFiles.filter((f) => f.kind === "zip").length;
   const totalSize = allFiles.reduce((sum, f) => sum + (f.size || 0), 0);
 
   const visibleFiles =
@@ -134,7 +136,8 @@ export function DeliveriesPageView() {
                   </h1>
                   <p className={styles.productionStats}>
                     {photoCount} {photoCount === 1 ? "foto" : "fotos"} · {videoCount}{" "}
-                    {videoCount === 1 ? "video" : "videos"} · Peso original total: {formatFileSize(totalSize)}
+                    {videoCount === 1 ? "video" : "videos"}
+                    {zipCount > 0 ? ` · ${zipCount} ZIP` : ""} · Peso original total: {formatFileSize(totalSize)}
                   </p>
                   {production.description ? (
                     <div className={styles.noteBox}>
@@ -149,7 +152,7 @@ export function DeliveriesPageView() {
                 </button>
               </header>
 
-              {photoCount > 0 && videoCount > 0 ? (
+              {[photoCount > 0, videoCount > 0, zipCount > 0].filter(Boolean).length > 1 ? (
                 <div className={styles.filterBar} role="group" aria-label="Filtrar material">
                   <button
                     type="button"
@@ -161,26 +164,42 @@ export function DeliveriesPageView() {
                   >
                     Todo ({allFiles.length})
                   </button>
-                  <button
-                    type="button"
-                    className={`${styles.filterBtn} ${filter === "image" ? styles.filterBtnActive : ""}`}
-                    onClick={() => {
-                      setFilter("image");
-                      setActiveIndex(null);
-                    }}
-                  >
-                    Fotos ({photoCount})
-                  </button>
-                  <button
-                    type="button"
-                    className={`${styles.filterBtn} ${filter === "video" ? styles.filterBtnActive : ""}`}
-                    onClick={() => {
-                      setFilter("video");
-                      setActiveIndex(null);
-                    }}
-                  >
-                    Videos ({videoCount})
-                  </button>
+                  {photoCount > 0 ? (
+                    <button
+                      type="button"
+                      className={`${styles.filterBtn} ${filter === "image" ? styles.filterBtnActive : ""}`}
+                      onClick={() => {
+                        setFilter("image");
+                        setActiveIndex(null);
+                      }}
+                    >
+                      Fotos ({photoCount})
+                    </button>
+                  ) : null}
+                  {videoCount > 0 ? (
+                    <button
+                      type="button"
+                      className={`${styles.filterBtn} ${filter === "video" ? styles.filterBtnActive : ""}`}
+                      onClick={() => {
+                        setFilter("video");
+                        setActiveIndex(null);
+                      }}
+                    >
+                      Videos ({videoCount})
+                    </button>
+                  ) : null}
+                  {zipCount > 0 ? (
+                    <button
+                      type="button"
+                      className={`${styles.filterBtn} ${filter === "zip" ? styles.filterBtnActive : ""}`}
+                      onClick={() => {
+                        setFilter("zip");
+                        setActiveIndex(null);
+                      }}
+                    >
+                      ZIP ({zipCount})
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -197,10 +216,20 @@ export function DeliveriesPageView() {
                         <button
                           type="button"
                           className={styles.thumbButton}
-                          onClick={() => setActiveIndex(idx)}
-                          aria-label={`Ver vista previa de ${file.originalName}`}
+                          onClick={() => {
+                            if (file.kind === "zip") {
+                              window.open(downloadHref, "_blank", "noopener,noreferrer");
+                              return;
+                            }
+                            setActiveIndex(idx);
+                          }}
+                          aria-label={
+                            file.kind === "zip"
+                              ? `Descargar ${file.originalName}`
+                              : `Ver vista previa de ${file.originalName}`
+                          }
                         >
-                          {previewSrc ? (
+                          {previewSrc && file.kind !== "zip" ? (
                             <img
                               className={styles.thumbImg}
                               src={previewSrc}
@@ -209,7 +238,11 @@ export function DeliveriesPageView() {
                             />
                           ) : (
                             <span className={styles.thumbFallback}>
-                              {file.kind === "video" ? "Video original" : "Foto original"}
+                              {file.kind === "zip"
+                                ? "ZIP original"
+                                : file.kind === "video"
+                                  ? "Video original"
+                                  : "Foto original"}
                             </span>
                           )}
                           {file.kind === "video" ? (
@@ -220,6 +253,7 @@ export function DeliveriesPageView() {
                               </span>
                             </>
                           ) : null}
+                          {file.kind === "zip" ? <span className={styles.mediaTag}>ZIP</span> : null}
                         </button>
 
                         <div className={styles.cardBody}>
@@ -298,6 +332,14 @@ export function DeliveriesPageView() {
                   controls
                   playsInline
                 />
+              ) : activeFile.kind === "zip" ? (
+                <div className={styles.zipPanel}>
+                  <p className={styles.zipTitle}>{productionKindLabel("zip")}</p>
+                  <p className={styles.zipCopy}>Paquete comprimido sin vista previa. Descarga el archivo original.</p>
+                  <a className={styles.downloadBtn} href={resolveProductionMediaUrl(activeFile.downloadUrl)}>
+                    Descargar ZIP
+                  </a>
+                </div>
               ) : (
                 <img
                   key={activeFile.id}

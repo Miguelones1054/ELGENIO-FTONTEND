@@ -11,6 +11,7 @@ import {
   formatFileSize,
   generateRandomPin,
   listAdminProductions,
+  productionKindLabel,
   resolveProductionMediaUrl,
   uploadProductionFileWithProgress,
   type AdminProduction,
@@ -396,7 +397,7 @@ export function ProductionsManager() {
       return kind !== null && f.size > 0;
     });
     if (files.length === 0) {
-      setInlineError("Solo se permiten fotos o videos compatibles con tamaño válido.");
+      setInlineError("Solo se permiten fotos, videos o ZIP compatibles con tamaño válido.");
       return;
     }
 
@@ -625,7 +626,8 @@ export function ProductionsManager() {
                 : "Toca aquí para elegir fotos y videos desde tu celular o computador"}
             </p>
             <p className={styles.dropzoneHint}>
-              Puedes seleccionar varios a la vez · HEIC, JPG, PNG, MOV y MP4 · Si vas a subir muchos, hazlo por lotes
+              Fotos, videos o ZIP · HEIC, JPG, PNG, MOV, MP4 y .zip · Sin miniatura en ZIP · Si vas a subir muchos, hazlo
+              por lotes
             </p>
             <input
               ref={fileInputRef}
@@ -697,10 +699,14 @@ export function ProductionsManager() {
                       <div className={styles.queueMeta}>
                         <span
                           className={`${styles.kindBadge} ${
-                            item.kind === "video" ? styles.kindVideo : styles.kindImage
+                            item.kind === "zip"
+                              ? styles.kindZip
+                              : item.kind === "video"
+                                ? styles.kindVideo
+                                : styles.kindImage
                           }`}
                         >
-                          {item.kind === "video" ? "Video" : "Foto"}
+                          {productionKindLabel(item.kind)}
                         </span>
                         <span className={styles.fileName} title={item.file.name}>
                           {item.file.name}
@@ -834,6 +840,7 @@ export function ProductionsManager() {
             {productions.map((prod) => {
               const photoCount = prod.files.filter((f) => f.kind === "image").length;
               const videoCount = prod.files.filter((f) => f.kind === "video").length;
+              const zipCount = prod.files.filter((f) => f.kind === "zip").length;
               const totalSize = prod.files.reduce((sum, f) => sum + (f.size || 0), 0);
               const isExpanded = Boolean(expandedIds[prod.id]);
               const isUploadingHere = inlineUpload?.productionId === prod.id;
@@ -848,8 +855,11 @@ export function ProductionsManager() {
                       </div>
                       <p className={styles.prodMeta}>
                         {photoCount} {photoCount === 1 ? "foto" : "fotos"} · {videoCount}{" "}
-                        {videoCount === 1 ? "video" : "videos"} · {formatFileSize(totalSize)} ·{" "}
-                        {formatDate(prod.createdAt)}
+                        {videoCount === 1 ? "video" : "videos"}
+                        {zipCount > 0
+                          ? ` · ${zipCount} ${zipCount === 1 ? "ZIP" : "ZIP"}`
+                          : ""}{" "}
+                        · {formatFileSize(totalSize)} · {formatDate(prod.createdAt)}
                       </p>
                       {prod.description ? <p className={styles.prodDesc}>{prod.description}</p> : null}
                     </div>
@@ -951,10 +961,16 @@ export function ProductionsManager() {
                                 <button
                                   type="button"
                                   className={styles.mediaThumbBtn}
-                                  onClick={() => setLightboxFile(file)}
-                                  title="Abrir vista previa"
+                                  onClick={() => {
+                                    if (file.kind === "zip") {
+                                      window.open(downloadHref, "_blank", "noopener,noreferrer");
+                                      return;
+                                    }
+                                    setLightboxFile(file);
+                                  }}
+                                  title={file.kind === "zip" ? "Descargar ZIP" : "Abrir vista previa"}
                                 >
-                                  {previewSrc ? (
+                                  {previewSrc && file.kind !== "zip" ? (
                                     <img
                                       className={styles.mediaThumbImg}
                                       src={previewSrc}
@@ -963,7 +979,7 @@ export function ProductionsManager() {
                                     />
                                   ) : (
                                     <span className={styles.videoPlaceholder}>
-                                      {file.kind === "video" ? "Video" : "Foto"}
+                                      {productionKindLabel(file.kind)}
                                     </span>
                                   )}
                                   {file.kind === "video" ? (
@@ -973,6 +989,9 @@ export function ProductionsManager() {
                                         ▶
                                       </span>
                                     </>
+                                  ) : null}
+                                  {file.kind === "zip" ? (
+                                    <span className={styles.videoBadge}>ZIP</span>
                                   ) : null}
                                 </button>
 
@@ -1076,6 +1095,19 @@ export function ProductionsManager() {
                   controls
                   playsInline
                 />
+              ) : lightboxFile.kind === "zip" ? (
+                <div className={styles.zipLightbox}>
+                  <p className={styles.zipLightboxTitle}>Archivo ZIP</p>
+                  <p className={styles.zipLightboxCopy}>
+                    Este paquete se entrega sin miniatura. Descarga el original completo.
+                  </p>
+                  <a
+                    className={styles.downloadLink}
+                    href={resolveProductionMediaUrl(lightboxFile.downloadUrl)}
+                  >
+                    Descargar ZIP
+                  </a>
+                </div>
               ) : (
                 <img
                   className={styles.lightboxImg}
